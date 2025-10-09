@@ -299,9 +299,9 @@ function Test-GraphConnection {
             return $false
         }
         
-        # Test connection with a simple API call
+        # Test connection with a simple API call aligned with requested scopes
         try {
-            $null = Get-MgOrganization -Top 1 -ErrorAction Stop
+            $null = Get-MgUser -Top 1 -ErrorAction Stop
             Write-Log -Message "Graph connection validated successfully" -Level SUCCESS
             return $true
         }
@@ -344,26 +344,83 @@ function Invoke-GraphAPIWithRetry {
             return & $ScriptBlock
         }
         catch {
-            $statusCode = $_.Exception.Response.StatusCode.value__
-            
-            # Check if error is retryable (429 = throttling, 5xx = server errors)
-            if ($statusCode -eq 429 -or ($statusCode -ge 500 -and $statusCode -lt 600)) {
-                if ($attempt -lt $MaxAttempts) {
-                    $retryAfter = $RetryDelay
-                    
-                    # Check for Retry-After header
-                    if ($_.Exception.Response.Headers -and $_.Exception.Response.Headers['Retry-After']) {
-                        $retryAfter = [int]$_.Exception.Response.Headers['Retry-After']
+            # Be defensive when extracting HTTP status code and headers
+            $statusCode = $null
+            $response = $null
+
+            try {
+                if ($_.Exception -and ($_.Exception.PSObject.Properties.Name -contains 'Response')) {
+                    $response = $_.Exception.Response
+                }
+            }
+            catch {}
+
+            if ($response) {
+                try {
+                    if ($response.StatusCode -is [int]) {
+                        $statusCode = [int]$response.StatusCode
                     }
-                    
-                    Write-Log -Message "Request throttled or server error (Status: $statusCode). Retrying in $retryAfter seconds (Attempt $attempt of $MaxAttempts)" -Level WARNING
-                    Start-Sleep -Seconds $retryAfter
-                    $attempt++
+                    elseif ($response.StatusCode -and ($response.StatusCode.PSObject.Properties.Name -contains 'value__')) {
+                        $statusCode = [int]$response.StatusCode.value__
+                    }
                 }
-                else {
-                    Write-Log -Message "Max retry attempts reached. Last error: $($_.Exception.Message)" -Level ERROR
-                    throw
+                catch {}
+            }
+
+            # Fallback: infer status from message when response is missing
+            if (-not $statusCode) {
+                $messageText = "$($_.Exception.Message)"
+                if ($messageText -match '429|TooManyRequests') { $statusCode = 429 }
+                elseif ($messageText -match '\b5\d{2}\b') {
+                    $candidate = [int]$Matches[0]
+                    if ($candidate -ge 500 -and $candidate -lt 600) { $statusCode = $candidate }
                 }
+            }
+
+            $isRetryable = $false
+            if ($statusCode -eq 429 -or ($statusCode -ge 500 -and $statusCode -lt 600)) { $isRetryable = $true }
+
+            if ($isRetryable -and $attempt -lt $MaxAttempts) {
+                $retryAfter = $RetryDelay
+
+                # Honor Retry-After header if present
+                try {
+                    if ($response -and $response.Headers) {
+                        $values = $null
+                        $usedTryGet = $false
+                        if ($response.Headers.PSObject.Methods.Name -contains 'TryGetValues') {
+                            $usedTryGet = $response.Headers.TryGetValues('Retry-After', [ref]$values)
+                        }
+
+                        if ($usedTryGet -and $values -and $values.Count -gt 0) {
+                            $parsed = 0
+                            if ([int]::TryParse("$($values[0])", [ref]$parsed)) {
+                                $retryAfter = $parsed
+                            }
+                            else {
+                                $dateHeader = $null
+                                if ([DateTime]::TryParse("$($values[0])", [ref]$dateHeader)) {
+                                    $delta = [int][Math]::Ceiling(($dateHeader.ToUniversalTime() - (Get-Date).ToUniversalTime()).TotalSeconds)
+                                    if ($delta -gt 0) { $retryAfter = $delta }
+                                }
+                            }
+                        }
+                        elseif ($response.Headers['Retry-After']) {
+                            $headerVal = $response.Headers['Retry-After'] | Select-Object -First 1
+                            $parsed2 = 0
+                            if ([int]::TryParse("$headerVal", [ref]$parsed2)) { $retryAfter = $parsed2 }
+                        }
+                    }
+                }
+                catch {}
+
+                Write-Log -Message "Request throttled or server error (Status: $statusCode). Retrying in $retryAfter seconds (Attempt $attempt of $MaxAttempts)" -Level WARNING
+                Start-Sleep -Seconds $retryAfter
+                $attempt++
+            }
+            elseif ($isRetryable -and $attempt -ge $MaxAttempts) {
+                Write-Log -Message "Max retry attempts reached. Last error: $($_.Exception.Message)" -Level ERROR
+                throw
             }
             else {
                 # Non-retryable error
@@ -517,7 +574,14 @@ function New-UserMappingTable {
             # Map by DisplayName
             if ($user.DisplayName) {
                 if ($mappingTable.ByDisplayName.ContainsKey($user.DisplayName)) {
-                    Write-Log -Message "Duplicate DisplayName found: $($user.DisplayName) - This is expected and handled" -Level DEBUG
+                    # Aggregate duplicates into an array to avoid data loss
+                    $existing = $mappingTable.ByDisplayName[$user.DisplayName]
+                    if ($existing -is [System.Collections.IList]) {
+                        if ($existing -notcontains $user.Id) { $mappingTable.ByDisplayName[$user.DisplayName] += $user.Id }
+                    }
+                    else {
+                        $mappingTable.ByDisplayName[$user.DisplayName] = @($existing, $user.Id)
+                    }
                     $duplicateDisplayName++
                 }
                 else {
@@ -528,7 +592,14 @@ function New-UserMappingTable {
             # Map by Mail
             if ($user.Mail) {
                 if ($mappingTable.ByMail.ContainsKey($user.Mail)) {
-                    Write-Log -Message "Duplicate Mail found: $($user.Mail)" -Level WARNING
+                    # Aggregate duplicates into an array to avoid data loss
+                    $existingMail = $mappingTable.ByMail[$user.Mail]
+                    if ($existingMail -is [System.Collections.IList]) {
+                        if ($existingMail -notcontains $user.Id) { $mappingTable.ByMail[$user.Mail] += $user.Id }
+                    }
+                    else {
+                        $mappingTable.ByMail[$user.Mail] = @($existingMail, $user.Id)
+                    }
                     $duplicateMail++
                 }
                 else {
@@ -618,7 +689,14 @@ function New-GroupMappingTable {
             # Map by DisplayName
             if ($group.DisplayName) {
                 if ($mappingTable.ByDisplayName.ContainsKey($group.DisplayName)) {
-                    Write-Log -Message "Duplicate group DisplayName found: $($group.DisplayName)" -Level WARNING
+                    # Aggregate duplicate display names
+                    $existing = $mappingTable.ByDisplayName[$group.DisplayName]
+                    if ($existing -is [System.Collections.IList]) {
+                        if ($existing -notcontains $group.Id) { $mappingTable.ByDisplayName[$group.DisplayName] += $group.Id }
+                    }
+                    else {
+                        $mappingTable.ByDisplayName[$group.DisplayName] = @($existing, $group.Id)
+                    }
                     $duplicateDisplayName++
                 }
                 else {
@@ -629,7 +707,14 @@ function New-GroupMappingTable {
             # Map by Mail
             if ($group.Mail) {
                 if ($mappingTable.ByMail.ContainsKey($group.Mail)) {
-                    Write-Log -Message "Duplicate group Mail found: $($group.Mail)" -Level WARNING
+                    # Aggregate duplicate mails
+                    $existingMail = $mappingTable.ByMail[$group.Mail]
+                    if ($existingMail -is [System.Collections.IList]) {
+                        if ($existingMail -notcontains $group.Id) { $mappingTable.ByMail[$group.Mail] += $group.Id }
+                    }
+                    else {
+                        $mappingTable.ByMail[$group.Mail] = @($existingMail, $group.Id)
+                    }
                     $duplicateMail++
                 }
                 else {
@@ -898,7 +983,7 @@ function Export-EntraIDEnterpriseApplications {
         
         if ($servicePrincipals.Count -eq 0) {
             Write-Log -Message "No enterprise applications found in tenant" -Level WARNING
-            return $false
+            return @{ Success = $false; Data = @() }
         }
         
         # Export to JSON
@@ -908,13 +993,13 @@ function Export-EntraIDEnterpriseApplications {
         Start-Sleep -Milliseconds 500
         Write-Progress -Activity "Exporting Enterprise Applications" -Completed
         
-        return $success
+        return @{ Success = $success; Data = $servicePrincipals }
     }
     catch {
         Write-Log -Message "Failed to export enterprise applications: $($_.Exception.Message)" -Level ERROR
         Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
         Write-Progress -Activity "Exporting Enterprise Applications" -Completed
-        return $false
+        return @{ Success = $false; Data = @() }
     }
 }
 
@@ -946,7 +1031,7 @@ function Export-EntraIDAppRegistrations {
         
         if ($applications.Count -eq 0) {
             Write-Log -Message "No app registrations found in tenant" -Level WARNING
-            return $false
+            return @{ Success = $false; Data = @() }
         }
         
         # Export to JSON
@@ -956,13 +1041,13 @@ function Export-EntraIDAppRegistrations {
         Start-Sleep -Milliseconds 500
         Write-Progress -Activity "Exporting App Registrations" -Completed
         
-        return $success
+        return @{ Success = $success; Data = $applications }
     }
     catch {
         Write-Log -Message "Failed to export app registrations: $($_.Exception.Message)" -Level ERROR
         Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
         Write-Progress -Activity "Exporting App Registrations" -Completed
-        return $false
+        return @{ Success = $false; Data = @() }
     }
 }
 
@@ -994,7 +1079,7 @@ function Export-EntraIDConditionalAccessPolicies {
         
         if ($policies.Count -eq 0) {
             Write-Log -Message "No conditional access policies found in tenant" -Level WARNING
-            return $false
+            return @{ Success = $false; Data = @() }
         }
         
         # Export to JSON
@@ -1004,13 +1089,13 @@ function Export-EntraIDConditionalAccessPolicies {
         Start-Sleep -Milliseconds 500
         Write-Progress -Activity "Exporting Conditional Access Policies" -Completed
         
-        return $success
+        return @{ Success = $success; Data = $policies }
     }
     catch {
         Write-Log -Message "Failed to export conditional access policies: $($_.Exception.Message)" -Level ERROR
         Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
         Write-Progress -Activity "Exporting Conditional Access Policies" -Completed
-        return $false
+        return @{ Success = $false; Data = @() }
     }
 }
 
@@ -1042,7 +1127,7 @@ function Export-EntraIDNamedLocations {
         
         if ($namedLocations.Count -eq 0) {
             Write-Log -Message "No named locations found in tenant" -Level WARNING
-            return $false
+            return @{ Success = $false; Data = @() }
         }
         
         # Export to JSON
@@ -1052,13 +1137,13 @@ function Export-EntraIDNamedLocations {
         Start-Sleep -Milliseconds 500
         Write-Progress -Activity "Exporting Named Locations" -Completed
         
-        return $success
+        return @{ Success = $success; Data = $namedLocations }
     }
     catch {
         Write-Log -Message "Failed to export named locations: $($_.Exception.Message)" -Level ERROR
         Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
         Write-Progress -Activity "Exporting Named Locations" -Completed
-        return $false
+        return @{ Success = $false; Data = @() }
     }
 }
 
@@ -1090,7 +1175,7 @@ function Export-EntraIDTermsOfUse {
         
         if ($termsOfUse.Count -eq 0) {
             Write-Log -Message "No terms of use agreements found in tenant" -Level WARNING
-            return $false
+            return @{ Success = $false; Data = @() }
         }
         
         # Export to JSON
@@ -1100,13 +1185,13 @@ function Export-EntraIDTermsOfUse {
         Start-Sleep -Milliseconds 500
         Write-Progress -Activity "Exporting Terms of Use" -Completed
         
-        return $success
+        return @{ Success = $success; Data = $termsOfUse }
     }
     catch {
         Write-Log -Message "Failed to export terms of use: $($_.Exception.Message)" -Level ERROR
         Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
         Write-Progress -Activity "Exporting Terms of Use" -Completed
-        return $false
+        return @{ Success = $false; Data = @() }
     }
 }
 
