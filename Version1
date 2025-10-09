@@ -1,0 +1,1325 @@
+<#
+.SYNOPSIS
+    Comprehensive Entra ID (Azure AD) Object Export Script using Microsoft Graph API
+
+.DESCRIPTION
+    This script exports multiple Entra ID object types to JSON files with full authentication handling,
+    comprehensive error management, and modular architecture. Exports include all available attributes
+    for each object type.
+
+.PARAMETER OutputDirectory
+    Directory path where JSON export files will be saved. Defaults to current directory.
+
+.PARAMETER AuthenticationMethod
+    Authentication method to use: 'Interactive', 'DeviceCode', or 'Certificate'
+    Default: 'Interactive'
+
+.PARAMETER TenantId
+    Azure AD Tenant ID (required for certificate authentication)
+
+.PARAMETER ClientId
+    Application (Client) ID (required for certificate authentication)
+
+.PARAMETER CertificateThumbprint
+    Certificate thumbprint (required for certificate authentication)
+
+.PARAMETER IncludeTimestamp
+    Include timestamp in output filenames
+
+.PARAMETER LogFilePath
+    Path to log file. If not specified, logs to console only.
+
+.EXAMPLE
+    .\Export-EntraIDObjects.ps1 -OutputDirectory "C:\Exports" -IncludeTimestamp
+
+.EXAMPLE
+    .\Export-EntraIDObjects.ps1 -AuthenticationMethod DeviceCode -LogFilePath "C:\Logs\export.log"
+
+.NOTES
+    Author: PowerShell Graph API Specialist
+    Version: 1.0.0
+    
+    REQUIRED MICROSOFT GRAPH API PERMISSIONS:
+    - User.Read.All
+    - Group.Read.All
+    - Application.Read.All
+    - Policy.Read.All
+    - Policy.Read.ConditionalAccess
+    - Agreement.Read.All
+    - Directory.Read.All
+    
+    These permissions must be granted as Application permissions for service principal authentication
+    or Delegated permissions for interactive/device code authentication.
+#>
+
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $false)]
+    [string]$OutputDirectory = (Get-Location).Path,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateSet('Interactive', 'DeviceCode', 'Certificate')]
+    [string]$AuthenticationMethod = 'Interactive',
+
+    [Parameter(Mandatory = $false)]
+    [string]$TenantId,
+
+    [Parameter(Mandatory = $false)]
+    [string]$ClientId,
+
+    [Parameter(Mandatory = $false)]
+    [string]$CertificateThumbprint,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$IncludeTimestamp,
+
+    [Parameter(Mandatory = $false)]
+    [string]$LogFilePath
+)
+
+#Requires -Modules Microsoft.Graph.Authentication, Microsoft.Graph.Users, Microsoft.Graph.Groups, Microsoft.Graph.Applications, Microsoft.Graph.Identity.SignIns
+
+# ============================================================================
+# CONFIGURATION SECTION
+# ============================================================================
+
+$script:Config = @{
+    # Microsoft Graph API Version
+    GraphApiVersion = 'v1.0'
+    
+    # Required Graph Scopes
+    RequiredScopes = @(
+        'User.Read.All'
+        'Group.Read.All'
+        'Application.Read.All'
+        'Policy.Read.All'
+        'Policy.Read.ConditionalAccess'
+        'Agreement.Read.All'
+        'Directory.Read.All'
+    )
+    
+    # Batch size for pagination
+    BatchSize = 999
+    
+    # Maximum retry attempts for throttling
+    MaxRetryAttempts = 5
+    
+    # Retry delay in seconds
+    RetryDelaySeconds = 30
+}
+
+# ============================================================================
+# LOGGING FUNCTIONS
+# ============================================================================
+
+function Write-Log {
+    <#
+    .SYNOPSIS
+        Writes log messages to console and optionally to a log file
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Message,
+        
+        [Parameter(Mandatory = $false)]
+        [ValidateSet('INFO', 'WARNING', 'ERROR', 'SUCCESS', 'DEBUG')]
+        [string]$Level = 'INFO'
+    )
+    
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $logMessage = "[$timestamp] [$Level] $Message"
+    
+    # Color coding for console output
+    switch ($Level) {
+        'ERROR'   { Write-Host $logMessage -ForegroundColor Red }
+        'WARNING' { Write-Host $logMessage -ForegroundColor Yellow }
+        'SUCCESS' { Write-Host $logMessage -ForegroundColor Green }
+        'DEBUG'   { Write-Host $logMessage -ForegroundColor Cyan }
+        default   { Write-Host $logMessage -ForegroundColor White }
+    }
+    
+    # Write to log file if specified
+    if ($script:LogFilePath) {
+        try {
+            Add-Content -Path $script:LogFilePath -Value $logMessage -ErrorAction Stop
+        }
+        catch {
+            Write-Warning "Failed to write to log file: $_"
+        }
+    }
+}
+
+function Write-ProgressLog {
+    <#
+    .SYNOPSIS
+        Writes progress information with progress bar
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Activity,
+        
+        [Parameter(Mandatory = $true)]
+        [string]$Status,
+        
+        [Parameter(Mandatory = $false)]
+        [int]$PercentComplete = -1,
+        
+        [Parameter(Mandatory = $false)]
+        [int]$Id = 0
+    )
+    
+    $params = @{
+        Activity = $Activity
+        Status   = $Status
+        Id       = $Id
+    }
+    
+    if ($PercentComplete -ge 0) {
+        $params['PercentComplete'] = $PercentComplete
+    }
+    
+    Write-Progress @params
+    Write-Log -Message "$Activity - $Status" -Level DEBUG
+}
+
+# ============================================================================
+# AUTHENTICATION FUNCTIONS
+# ============================================================================
+
+function Connect-MicrosoftGraphAPI {
+    <#
+    .SYNOPSIS
+        Handles Microsoft Graph authentication with multiple methods
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('Interactive', 'DeviceCode', 'Certificate')]
+        [string]$Method,
+        
+        [Parameter(Mandatory = $false)]
+        [string]$TenantId,
+        
+        [Parameter(Mandatory = $false)]
+        [string]$ClientId,
+        
+        [Parameter(Mandatory = $false)]
+        [string]$CertificateThumbprint,
+        
+        [Parameter(Mandatory = $true)]
+        [string[]]$Scopes
+    )
+    
+    Write-Log -Message "Initiating Microsoft Graph authentication using $Method method" -Level INFO
+    
+    try {
+        # Disconnect any existing sessions
+        $existingConnection = Get-MgContext -ErrorAction SilentlyContinue
+        if ($existingConnection) {
+            Write-Log -Message "Disconnecting existing Graph session" -Level INFO
+            Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null
+        }
+        
+        switch ($Method) {
+            'Interactive' {
+                Write-Log -Message "Using interactive authentication" -Level INFO
+                $connectParams = @{
+                    Scopes = $Scopes
+                    ErrorAction = 'Stop'
+                }
+                
+                if ($TenantId) {
+                    $connectParams['TenantId'] = $TenantId
+                }
+                
+                Connect-MgGraph @connectParams | Out-Null
+            }
+            
+            'DeviceCode' {
+                Write-Log -Message "Using device code authentication" -Level INFO
+                $connectParams = @{
+                    Scopes = $Scopes
+                    UseDeviceCode = $true
+                    ErrorAction = 'Stop'
+                }
+                
+                if ($TenantId) {
+                    $connectParams['TenantId'] = $TenantId
+                }
+                
+                Connect-MgGraph @connectParams | Out-Null
+            }
+            
+            'Certificate' {
+                if (-not $TenantId -or -not $ClientId -or -not $CertificateThumbprint) {
+                    throw "Certificate authentication requires TenantId, ClientId, and CertificateThumbprint parameters"
+                }
+                
+                Write-Log -Message "Using certificate-based authentication" -Level INFO
+                Connect-MgGraph -ClientId $ClientId -TenantId $TenantId -CertificateThumbprint $CertificateThumbprint -ErrorAction Stop | Out-Null
+            }
+        }
+        
+        # Verify connection
+        $context = Get-MgContext
+        if ($context) {
+            Write-Log -Message "Successfully authenticated to Microsoft Graph" -Level SUCCESS
+            Write-Log -Message "Tenant: $($context.TenantId)" -Level INFO
+            Write-Log -Message "Account: $($context.Account)" -Level INFO
+            Write-Log -Message "Scopes: $($context.Scopes -join ', ')" -Level INFO
+            return $true
+        }
+        else {
+            throw "Authentication successful but context not established"
+        }
+    }
+    catch {
+        Write-Log -Message "Authentication failed: $($_.Exception.Message)" -Level ERROR
+        return $false
+    }
+}
+
+function Test-GraphConnection {
+    <#
+    .SYNOPSIS
+        Validates Microsoft Graph connection and permissions
+    #>
+    [CmdletBinding()]
+    param()
+    
+    Write-Log -Message "Validating Graph connection and permissions" -Level INFO
+    
+    try {
+        $context = Get-MgContext -ErrorAction Stop
+        
+        if (-not $context) {
+            Write-Log -Message "No active Graph connection found" -Level ERROR
+            return $false
+        }
+        
+        # Test connection with a simple API call
+        try {
+            $null = Get-MgOrganization -Top 1 -ErrorAction Stop
+            Write-Log -Message "Graph connection validated successfully" -Level SUCCESS
+            return $true
+        }
+        catch {
+            Write-Log -Message "Graph connection exists but API call failed: $($_.Exception.Message)" -Level ERROR
+            return $false
+        }
+    }
+    catch {
+        Write-Log -Message "Failed to validate Graph connection: $($_.Exception.Message)" -Level ERROR
+        return $false
+    }
+}
+
+# ============================================================================
+# UTILITY FUNCTIONS
+# ============================================================================
+
+function Invoke-GraphAPIWithRetry {
+    <#
+    .SYNOPSIS
+        Executes Graph API calls with retry logic for throttling and transient errors
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$ScriptBlock,
+        
+        [Parameter(Mandatory = $false)]
+        [int]$MaxAttempts = $script:Config.MaxRetryAttempts,
+        
+        [Parameter(Mandatory = $false)]
+        [int]$RetryDelay = $script:Config.RetryDelaySeconds
+    )
+    
+    $attempt = 1
+    
+    while ($attempt -le $MaxAttempts) {
+        try {
+            return & $ScriptBlock
+        }
+        catch {
+            $statusCode = $_.Exception.Response.StatusCode.value__
+            
+            # Check if error is retryable (429 = throttling, 5xx = server errors)
+            if ($statusCode -eq 429 -or ($statusCode -ge 500 -and $statusCode -lt 600)) {
+                if ($attempt -lt $MaxAttempts) {
+                    $retryAfter = $RetryDelay
+                    
+                    # Check for Retry-After header
+                    if ($_.Exception.Response.Headers -and $_.Exception.Response.Headers['Retry-After']) {
+                        $retryAfter = [int]$_.Exception.Response.Headers['Retry-After']
+                    }
+                    
+                    Write-Log -Message "Request throttled or server error (Status: $statusCode). Retrying in $retryAfter seconds (Attempt $attempt of $MaxAttempts)" -Level WARNING
+                    Start-Sleep -Seconds $retryAfter
+                    $attempt++
+                }
+                else {
+                    Write-Log -Message "Max retry attempts reached. Last error: $($_.Exception.Message)" -Level ERROR
+                    throw
+                }
+            }
+            else {
+                # Non-retryable error
+                throw
+            }
+        }
+    }
+}
+
+function Export-ToJson {
+    <#
+    .SYNOPSIS
+        Exports data to JSON file with proper formatting
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [object]$Data,
+        
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        
+        [Parameter(Mandatory = $true)]
+        [string]$ObjectType
+    )
+    
+    try {
+        Write-Log -Message "Exporting $ObjectType to JSON: $FilePath" -Level INFO
+        
+        # Create metadata
+        $exportData = @{
+            ExportDate = (Get-Date).ToString('o')
+            ObjectType = $ObjectType
+            TotalCount = $Data.Count
+            Data = $Data
+        }
+        
+        # Convert to JSON with depth to handle nested objects
+        $jsonContent = $exportData | ConvertTo-Json -Depth 100 -Compress:$false
+        
+        # Write to file
+        [System.IO.File]::WriteAllText($FilePath, $jsonContent, [System.Text.Encoding]::UTF8)
+        
+        $fileSizeMB = [math]::Round((Get-Item $FilePath).Length / 1MB, 2)
+        Write-Log -Message "Successfully exported $($Data.Count) $ObjectType objects (File size: $fileSizeMB MB)" -Level SUCCESS
+        
+        return $true
+    }
+    catch {
+        Write-Log -Message "Failed to export $ObjectType to JSON: $($_.Exception.Message)" -Level ERROR
+        return $false
+    }
+}
+
+function New-ExportFileName {
+    <#
+    .SYNOPSIS
+        Generates standardized export file names
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ObjectType,
+        
+        [Parameter(Mandatory = $true)]
+        [string]$OutputDirectory,
+        
+        [Parameter(Mandatory = $false)]
+        [switch]$IncludeTimestamp
+    )
+    
+    $fileName = $ObjectType
+    
+    if ($IncludeTimestamp) {
+        $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+        $fileName = "$ObjectType`_$timestamp"
+    }
+    
+    $fileName = "$fileName.json"
+    return Join-Path -Path $OutputDirectory -ChildPath $fileName
+}
+
+# ============================================================================
+# MAPPING TABLE FUNCTIONS
+# ============================================================================
+
+function New-UserMappingTable {
+    <#
+    .SYNOPSIS
+        Creates a mapping hashtable for Entra ID users (Name -> ID and ID -> Name)
+    .DESCRIPTION
+        Builds hashtables to quickly lookup user IDs by name and names by ID.
+        Multiple lookup options are provided: UserPrincipalName, DisplayName, and Mail.
+    .PARAMETER Users
+        Array of user objects from Microsoft Graph
+    .OUTPUTS
+        Hashtable with the following structure:
+        @{
+            ByUserPrincipalName = @{ "user@domain.com" = "user-id-guid" }
+            ByDisplayName = @{ "John Doe" = "user-id-guid" }
+            ByMail = @{ "user@domain.com" = "user-id-guid" }
+            ById = @{ "user-id-guid" = @{ UPN = "user@domain.com"; DisplayName = "John Doe"; Mail = "user@domain.com" } }
+        }
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [array]$Users
+    )
+    
+    Write-Log -Message "Creating user mapping tables..." -Level INFO
+    
+    try {
+        $mappingTable = @{
+            ByUserPrincipalName = @{}
+            ByDisplayName = @{}
+            ByMail = @{}
+            ById = @{}
+        }
+        
+        $duplicateUPN = 0
+        $duplicateDisplayName = 0
+        $duplicateMail = 0
+        
+        foreach ($user in $Users) {
+            if (-not $user.Id) {
+                Write-Log -Message "Skipping user without ID" -Level WARNING
+                continue
+            }
+            
+            # Create ById entry with all identifiers
+            $userInfo = @{
+                UserPrincipalName = $user.UserPrincipalName
+                DisplayName = $user.DisplayName
+                Mail = $user.Mail
+                Id = $user.Id
+            }
+            $mappingTable.ById[$user.Id] = $userInfo
+            
+            # Map by UserPrincipalName
+            if ($user.UserPrincipalName) {
+                if ($mappingTable.ByUserPrincipalName.ContainsKey($user.UserPrincipalName)) {
+                    Write-Log -Message "Duplicate UserPrincipalName found: $($user.UserPrincipalName)" -Level WARNING
+                    $duplicateUPN++
+                }
+                else {
+                    $mappingTable.ByUserPrincipalName[$user.UserPrincipalName] = $user.Id
+                }
+            }
+            
+            # Map by DisplayName
+            if ($user.DisplayName) {
+                if ($mappingTable.ByDisplayName.ContainsKey($user.DisplayName)) {
+                    Write-Log -Message "Duplicate DisplayName found: $($user.DisplayName) - This is expected and handled" -Level DEBUG
+                    $duplicateDisplayName++
+                }
+                else {
+                    $mappingTable.ByDisplayName[$user.DisplayName] = $user.Id
+                }
+            }
+            
+            # Map by Mail
+            if ($user.Mail) {
+                if ($mappingTable.ByMail.ContainsKey($user.Mail)) {
+                    Write-Log -Message "Duplicate Mail found: $($user.Mail)" -Level WARNING
+                    $duplicateMail++
+                }
+                else {
+                    $mappingTable.ByMail[$user.Mail] = $user.Id
+                }
+            }
+        }
+        
+        Write-Log -Message "User mapping table created successfully" -Level SUCCESS
+        Write-Log -Message "  - Total users: $($Users.Count)" -Level INFO
+        Write-Log -Message "  - Mapped by UPN: $($mappingTable.ByUserPrincipalName.Count)" -Level INFO
+        Write-Log -Message "  - Mapped by DisplayName: $($mappingTable.ByDisplayName.Count)" -Level INFO
+        Write-Log -Message "  - Mapped by Mail: $($mappingTable.ByMail.Count)" -Level INFO
+        Write-Log -Message "  - Mapped by ID: $($mappingTable.ById.Count)" -Level INFO
+        
+        if ($duplicateUPN -gt 0) {
+            Write-Log -Message "  - Duplicate UPNs found: $duplicateUPN" -Level WARNING
+        }
+        if ($duplicateDisplayName -gt 0) {
+            Write-Log -Message "  - Duplicate DisplayNames found: $duplicateDisplayName" -Level DEBUG
+        }
+        if ($duplicateMail -gt 0) {
+            Write-Log -Message "  - Duplicate Mails found: $duplicateMail" -Level WARNING
+        }
+        
+        return $mappingTable
+    }
+    catch {
+        Write-Log -Message "Failed to create user mapping table: $($_.Exception.Message)" -Level ERROR
+        return $null
+    }
+}
+
+function New-GroupMappingTable {
+    <#
+    .SYNOPSIS
+        Creates a mapping hashtable for Entra ID groups (Name -> ID and ID -> Name)
+    .DESCRIPTION
+        Builds hashtables to quickly lookup group IDs by name and names by ID.
+        Multiple lookup options are provided: DisplayName and Mail.
+    .PARAMETER Groups
+        Array of group objects from Microsoft Graph
+    .OUTPUTS
+        Hashtable with the following structure:
+        @{
+            ByDisplayName = @{ "Group Name" = "group-id-guid" }
+            ByMail = @{ "group@domain.com" = "group-id-guid" }
+            ById = @{ "group-id-guid" = @{ DisplayName = "Group Name"; Mail = "group@domain.com"; GroupTypes = @() } }
+        }
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [array]$Groups
+    )
+    
+    Write-Log -Message "Creating group mapping tables..." -Level INFO
+    
+    try {
+        $mappingTable = @{
+            ByDisplayName = @{}
+            ByMail = @{}
+            ById = @{}
+        }
+        
+        $duplicateDisplayName = 0
+        $duplicateMail = 0
+        
+        foreach ($group in $Groups) {
+            if (-not $group.Id) {
+                Write-Log -Message "Skipping group without ID" -Level WARNING
+                continue
+            }
+            
+            # Create ById entry with all identifiers
+            $groupInfo = @{
+                DisplayName = $group.DisplayName
+                Mail = $group.Mail
+                MailNickname = $group.MailNickname
+                GroupTypes = $group.GroupTypes
+                Id = $group.Id
+                SecurityEnabled = $group.SecurityEnabled
+                MailEnabled = $group.MailEnabled
+            }
+            $mappingTable.ById[$group.Id] = $groupInfo
+            
+            # Map by DisplayName
+            if ($group.DisplayName) {
+                if ($mappingTable.ByDisplayName.ContainsKey($group.DisplayName)) {
+                    Write-Log -Message "Duplicate group DisplayName found: $($group.DisplayName)" -Level WARNING
+                    $duplicateDisplayName++
+                }
+                else {
+                    $mappingTable.ByDisplayName[$group.DisplayName] = $group.Id
+                }
+            }
+            
+            # Map by Mail
+            if ($group.Mail) {
+                if ($mappingTable.ByMail.ContainsKey($group.Mail)) {
+                    Write-Log -Message "Duplicate group Mail found: $($group.Mail)" -Level WARNING
+                    $duplicateMail++
+                }
+                else {
+                    $mappingTable.ByMail[$group.Mail] = $group.Id
+                }
+            }
+        }
+        
+        Write-Log -Message "Group mapping table created successfully" -Level SUCCESS
+        Write-Log -Message "  - Total groups: $($Groups.Count)" -Level INFO
+        Write-Log -Message "  - Mapped by DisplayName: $($mappingTable.ByDisplayName.Count)" -Level INFO
+        Write-Log -Message "  - Mapped by Mail: $($mappingTable.ByMail.Count)" -Level INFO
+        Write-Log -Message "  - Mapped by ID: $($mappingTable.ById.Count)" -Level INFO
+        
+        if ($duplicateDisplayName -gt 0) {
+            Write-Log -Message "  - Duplicate DisplayNames found: $duplicateDisplayName" -Level WARNING
+        }
+        if ($duplicateMail -gt 0) {
+            Write-Log -Message "  - Duplicate Mails found: $duplicateMail" -Level WARNING
+        }
+        
+        return $mappingTable
+    }
+    catch {
+        Write-Log -Message "Failed to create group mapping table: $($_.Exception.Message)" -Level ERROR
+        return $null
+    }
+}
+
+function Export-MappingTables {
+    <#
+    .SYNOPSIS
+        Exports mapping tables to JSON files for later use
+    .DESCRIPTION
+        Saves the user and group mapping tables to JSON files for reference and reuse
+    .PARAMETER UserMappingTable
+        User mapping hashtable from New-UserMappingTable
+    .PARAMETER GroupMappingTable
+        Group mapping hashtable from New-GroupMappingTable
+    .PARAMETER OutputDirectory
+        Directory where mapping files should be saved
+    .PARAMETER IncludeTimestamp
+        Whether to include timestamp in filenames
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [hashtable]$UserMappingTable,
+        
+        [Parameter(Mandatory = $false)]
+        [hashtable]$GroupMappingTable,
+        
+        [Parameter(Mandatory = $true)]
+        [string]$OutputDirectory,
+        
+        [Parameter(Mandatory = $false)]
+        [switch]$IncludeTimestamp
+    )
+    
+    Write-Log -Message "Exporting mapping tables to JSON files..." -Level INFO
+    
+    $results = @{
+        UserMapping = $false
+        GroupMapping = $false
+    }
+    
+    try {
+        if ($UserMappingTable) {
+            $userMappingPath = New-ExportFileName -ObjectType "UserMappingTable" -OutputDirectory $OutputDirectory -IncludeTimestamp:$IncludeTimestamp
+            
+            $userMappingExport = @{
+                ExportDate = (Get-Date).ToString('o')
+                ObjectType = "UserMappingTable"
+                TotalUsers = $UserMappingTable.ById.Count
+                MappingTypes = @{
+                    ByUserPrincipalName = $UserMappingTable.ByUserPrincipalName.Count
+                    ByDisplayName = $UserMappingTable.ByDisplayName.Count
+                    ByMail = $UserMappingTable.ByMail.Count
+                    ById = $UserMappingTable.ById.Count
+                }
+                Mappings = $UserMappingTable
+            }
+            
+            $jsonContent = $userMappingExport | ConvertTo-Json -Depth 10 -Compress:$false
+            [System.IO.File]::WriteAllText($userMappingPath, $jsonContent, [System.Text.Encoding]::UTF8)
+            
+            Write-Log -Message "User mapping table exported to: $userMappingPath" -Level SUCCESS
+            $results.UserMapping = $true
+        }
+        
+        if ($GroupMappingTable) {
+            $groupMappingPath = New-ExportFileName -ObjectType "GroupMappingTable" -OutputDirectory $OutputDirectory -IncludeTimestamp:$IncludeTimestamp
+            
+            $groupMappingExport = @{
+                ExportDate = (Get-Date).ToString('o')
+                ObjectType = "GroupMappingTable"
+                TotalGroups = $GroupMappingTable.ById.Count
+                MappingTypes = @{
+                    ByDisplayName = $GroupMappingTable.ByDisplayName.Count
+                    ByMail = $GroupMappingTable.ByMail.Count
+                    ById = $GroupMappingTable.ById.Count
+                }
+                Mappings = $GroupMappingTable
+            }
+            
+            $jsonContent = $groupMappingExport | ConvertTo-Json -Depth 10 -Compress:$false
+            [System.IO.File]::WriteAllText($groupMappingPath, $jsonContent, [System.Text.Encoding]::UTF8)
+            
+            Write-Log -Message "Group mapping table exported to: $groupMappingPath" -Level SUCCESS
+            $results.GroupMapping = $true
+        }
+        
+        return $results
+    }
+    catch {
+        Write-Log -Message "Failed to export mapping tables: $($_.Exception.Message)" -Level ERROR
+        return $results
+    }
+}
+
+# ============================================================================
+# EXPORT FUNCTIONS
+# ============================================================================
+
+function Export-EntraIDUsers {
+    <#
+    .SYNOPSIS
+        Exports all Entra ID users with all attributes
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath
+    )
+    
+    Write-Log -Message "Starting export of Entra ID Users" -Level INFO
+    
+    try {
+        $users = @()
+        $pageCount = 0
+        
+        Write-ProgressLog -Activity "Exporting Users" -Status "Retrieving users from Entra ID..." -PercentComplete 0
+        
+        # Use Invoke-GraphAPIWithRetry for the initial request
+        $result = Invoke-GraphAPIWithRetry -ScriptBlock {
+            Get-MgUser -All -Property * -ErrorAction Stop
+        }
+        
+        $users = @($result)
+        
+        Write-ProgressLog -Activity "Exporting Users" -Status "Retrieved $($users.Count) users" -PercentComplete 50
+        
+        if ($users.Count -eq 0) {
+            Write-Log -Message "No users found in tenant" -Level WARNING
+            return @{
+                Success = $false
+                Data = @()
+            }
+        }
+        
+        # Export to JSON
+        $success = Export-ToJson -Data $users -FilePath $OutputPath -ObjectType "Users"
+        
+        Write-ProgressLog -Activity "Exporting Users" -Status "Export complete" -PercentComplete 100
+        Start-Sleep -Milliseconds 500
+        Write-Progress -Activity "Exporting Users" -Completed
+        
+        return @{
+            Success = $success
+            Data = $users
+        }
+    }
+    catch {
+        Write-Log -Message "Failed to export users: $($_.Exception.Message)" -Level ERROR
+        Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
+        Write-Progress -Activity "Exporting Users" -Completed
+        return @{
+            Success = $false
+            Data = @()
+        }
+    }
+}
+
+function Export-EntraIDGroups {
+    <#
+    .SYNOPSIS
+        Exports all Entra ID groups with all attributes
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath
+    )
+    
+    Write-Log -Message "Starting export of Entra ID Groups" -Level INFO
+    
+    try {
+        $groups = @()
+        
+        Write-ProgressLog -Activity "Exporting Groups" -Status "Retrieving groups from Entra ID..." -PercentComplete 0
+        
+        $result = Invoke-GraphAPIWithRetry -ScriptBlock {
+            Get-MgGroup -All -Property * -ErrorAction Stop
+        }
+        
+        $groups = @($result)
+        
+        Write-ProgressLog -Activity "Exporting Groups" -Status "Retrieved $($groups.Count) groups" -PercentComplete 50
+        
+        if ($groups.Count -eq 0) {
+            Write-Log -Message "No groups found in tenant" -Level WARNING
+            return @{
+                Success = $false
+                Data = @()
+            }
+        }
+        
+        # Export to JSON
+        $success = Export-ToJson -Data $groups -FilePath $OutputPath -ObjectType "Groups"
+        
+        Write-ProgressLog -Activity "Exporting Groups" -Status "Export complete" -PercentComplete 100
+        Start-Sleep -Milliseconds 500
+        Write-Progress -Activity "Exporting Groups" -Completed
+        
+        return @{
+            Success = $success
+            Data = $groups
+        }
+    }
+    catch {
+        Write-Log -Message "Failed to export groups: $($_.Exception.Message)" -Level ERROR
+        Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
+        Write-Progress -Activity "Exporting Groups" -Completed
+        return @{
+            Success = $false
+            Data = @()
+        }
+    }
+}
+
+function Export-EntraIDEnterpriseApplications {
+    <#
+    .SYNOPSIS
+        Exports all Enterprise Applications (Service Principals) with all attributes
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath
+    )
+    
+    Write-Log -Message "Starting export of Enterprise Applications" -Level INFO
+    
+    try {
+        $servicePrincipals = @()
+        
+        Write-ProgressLog -Activity "Exporting Enterprise Applications" -Status "Retrieving service principals from Entra ID..." -PercentComplete 0
+        
+        $result = Invoke-GraphAPIWithRetry -ScriptBlock {
+            Get-MgServicePrincipal -All -Property * -ErrorAction Stop
+        }
+        
+        $servicePrincipals = @($result)
+        
+        Write-ProgressLog -Activity "Exporting Enterprise Applications" -Status "Retrieved $($servicePrincipals.Count) service principals" -PercentComplete 50
+        
+        if ($servicePrincipals.Count -eq 0) {
+            Write-Log -Message "No enterprise applications found in tenant" -Level WARNING
+            return $false
+        }
+        
+        # Export to JSON
+        $success = Export-ToJson -Data $servicePrincipals -FilePath $OutputPath -ObjectType "EnterpriseApplications"
+        
+        Write-ProgressLog -Activity "Exporting Enterprise Applications" -Status "Export complete" -PercentComplete 100
+        Start-Sleep -Milliseconds 500
+        Write-Progress -Activity "Exporting Enterprise Applications" -Completed
+        
+        return $success
+    }
+    catch {
+        Write-Log -Message "Failed to export enterprise applications: $($_.Exception.Message)" -Level ERROR
+        Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
+        Write-Progress -Activity "Exporting Enterprise Applications" -Completed
+        return $false
+    }
+}
+
+function Export-EntraIDAppRegistrations {
+    <#
+    .SYNOPSIS
+        Exports all App Registrations with all attributes
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath
+    )
+    
+    Write-Log -Message "Starting export of App Registrations" -Level INFO
+    
+    try {
+        $applications = @()
+        
+        Write-ProgressLog -Activity "Exporting App Registrations" -Status "Retrieving applications from Entra ID..." -PercentComplete 0
+        
+        $result = Invoke-GraphAPIWithRetry -ScriptBlock {
+            Get-MgApplication -All -Property * -ErrorAction Stop
+        }
+        
+        $applications = @($result)
+        
+        Write-ProgressLog -Activity "Exporting App Registrations" -Status "Retrieved $($applications.Count) applications" -PercentComplete 50
+        
+        if ($applications.Count -eq 0) {
+            Write-Log -Message "No app registrations found in tenant" -Level WARNING
+            return $false
+        }
+        
+        # Export to JSON
+        $success = Export-ToJson -Data $applications -FilePath $OutputPath -ObjectType "AppRegistrations"
+        
+        Write-ProgressLog -Activity "Exporting App Registrations" -Status "Export complete" -PercentComplete 100
+        Start-Sleep -Milliseconds 500
+        Write-Progress -Activity "Exporting App Registrations" -Completed
+        
+        return $success
+    }
+    catch {
+        Write-Log -Message "Failed to export app registrations: $($_.Exception.Message)" -Level ERROR
+        Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
+        Write-Progress -Activity "Exporting App Registrations" -Completed
+        return $false
+    }
+}
+
+function Export-EntraIDConditionalAccessPolicies {
+    <#
+    .SYNOPSIS
+        Exports all Conditional Access policies with all attributes
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath
+    )
+    
+    Write-Log -Message "Starting export of Conditional Access Policies" -Level INFO
+    
+    try {
+        $policies = @()
+        
+        Write-ProgressLog -Activity "Exporting Conditional Access Policies" -Status "Retrieving policies from Entra ID..." -PercentComplete 0
+        
+        $result = Invoke-GraphAPIWithRetry -ScriptBlock {
+            Get-MgIdentityConditionalAccessPolicy -All -ErrorAction Stop
+        }
+        
+        $policies = @($result)
+        
+        Write-ProgressLog -Activity "Exporting Conditional Access Policies" -Status "Retrieved $($policies.Count) policies" -PercentComplete 50
+        
+        if ($policies.Count -eq 0) {
+            Write-Log -Message "No conditional access policies found in tenant" -Level WARNING
+            return $false
+        }
+        
+        # Export to JSON
+        $success = Export-ToJson -Data $policies -FilePath $OutputPath -ObjectType "ConditionalAccessPolicies"
+        
+        Write-ProgressLog -Activity "Exporting Conditional Access Policies" -Status "Export complete" -PercentComplete 100
+        Start-Sleep -Milliseconds 500
+        Write-Progress -Activity "Exporting Conditional Access Policies" -Completed
+        
+        return $success
+    }
+    catch {
+        Write-Log -Message "Failed to export conditional access policies: $($_.Exception.Message)" -Level ERROR
+        Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
+        Write-Progress -Activity "Exporting Conditional Access Policies" -Completed
+        return $false
+    }
+}
+
+function Export-EntraIDNamedLocations {
+    <#
+    .SYNOPSIS
+        Exports all Named Locations with all attributes
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath
+    )
+    
+    Write-Log -Message "Starting export of Named Locations" -Level INFO
+    
+    try {
+        $namedLocations = @()
+        
+        Write-ProgressLog -Activity "Exporting Named Locations" -Status "Retrieving named locations from Entra ID..." -PercentComplete 0
+        
+        $result = Invoke-GraphAPIWithRetry -ScriptBlock {
+            Get-MgIdentityConditionalAccessNamedLocation -All -ErrorAction Stop
+        }
+        
+        $namedLocations = @($result)
+        
+        Write-ProgressLog -Activity "Exporting Named Locations" -Status "Retrieved $($namedLocations.Count) named locations" -PercentComplete 50
+        
+        if ($namedLocations.Count -eq 0) {
+            Write-Log -Message "No named locations found in tenant" -Level WARNING
+            return $false
+        }
+        
+        # Export to JSON
+        $success = Export-ToJson -Data $namedLocations -FilePath $OutputPath -ObjectType "NamedLocations"
+        
+        Write-ProgressLog -Activity "Exporting Named Locations" -Status "Export complete" -PercentComplete 100
+        Start-Sleep -Milliseconds 500
+        Write-Progress -Activity "Exporting Named Locations" -Completed
+        
+        return $success
+    }
+    catch {
+        Write-Log -Message "Failed to export named locations: $($_.Exception.Message)" -Level ERROR
+        Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
+        Write-Progress -Activity "Exporting Named Locations" -Completed
+        return $false
+    }
+}
+
+function Export-EntraIDTermsOfUse {
+    <#
+    .SYNOPSIS
+        Exports all Terms of Use agreements with all attributes
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath
+    )
+    
+    Write-Log -Message "Starting export of Terms of Use" -Level INFO
+    
+    try {
+        $termsOfUse = @()
+        
+        Write-ProgressLog -Activity "Exporting Terms of Use" -Status "Retrieving agreements from Entra ID..." -PercentComplete 0
+        
+        $result = Invoke-GraphAPIWithRetry -ScriptBlock {
+            Get-MgAgreement -All -ErrorAction Stop
+        }
+        
+        $termsOfUse = @($result)
+        
+        Write-ProgressLog -Activity "Exporting Terms of Use" -Status "Retrieved $($termsOfUse.Count) agreements" -PercentComplete 50
+        
+        if ($termsOfUse.Count -eq 0) {
+            Write-Log -Message "No terms of use agreements found in tenant" -Level WARNING
+            return $false
+        }
+        
+        # Export to JSON
+        $success = Export-ToJson -Data $termsOfUse -FilePath $OutputPath -ObjectType "TermsOfUse"
+        
+        Write-ProgressLog -Activity "Exporting Terms of Use" -Status "Export complete" -PercentComplete 100
+        Start-Sleep -Milliseconds 500
+        Write-Progress -Activity "Exporting Terms of Use" -Completed
+        
+        return $success
+    }
+    catch {
+        Write-Log -Message "Failed to export terms of use: $($_.Exception.Message)" -Level ERROR
+        Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
+        Write-Progress -Activity "Exporting Terms of Use" -Completed
+        return $false
+    }
+}
+
+# ============================================================================
+# MAIN EXECUTION
+# ============================================================================
+
+function Start-EntraIDExport {
+    <#
+    .SYNOPSIS
+        Main function to orchestrate all exports
+    #>
+    [CmdletBinding()]
+    param()
+    
+    $startTime = Get-Date
+    Write-Log -Message "========================================" -Level INFO
+    Write-Log -Message "Entra ID Export Script Started" -Level INFO
+    Write-Log -Message "========================================" -Level INFO
+    
+    # Validate output directory
+    if (-not (Test-Path -Path $OutputDirectory)) {
+        Write-Log -Message "Creating output directory: $OutputDirectory" -Level INFO
+        try {
+            New-Item -Path $OutputDirectory -ItemType Directory -Force -ErrorAction Stop | Out-Null
+        }
+        catch {
+            Write-Log -Message "Failed to create output directory: $($_.Exception.Message)" -Level ERROR
+            return
+        }
+    }
+    
+    # Initialize log file if specified
+    if ($LogFilePath) {
+        $script:LogFilePath = $LogFilePath
+        $logDir = Split-Path -Path $LogFilePath -Parent
+        if ($logDir -and -not (Test-Path -Path $logDir)) {
+            New-Item -Path $logDir -ItemType Directory -Force | Out-Null
+        }
+        Write-Log -Message "Logging to file: $LogFilePath" -Level INFO
+    }
+    
+    # Authenticate to Microsoft Graph
+    Write-Log -Message "Initiating authentication..." -Level INFO
+    $authParams = @{
+        Method = $AuthenticationMethod
+        Scopes = $script:Config.RequiredScopes
+    }
+    
+    if ($TenantId) { $authParams['TenantId'] = $TenantId }
+    if ($ClientId) { $authParams['ClientId'] = $ClientId }
+    if ($CertificateThumbprint) { $authParams['CertificateThumbprint'] = $CertificateThumbprint }
+    
+    $authSuccess = Connect-MicrosoftGraphAPI @authParams
+    
+    if (-not $authSuccess) {
+        Write-Log -Message "Authentication failed. Exiting script." -Level ERROR
+        return
+    }
+    
+    # Validate connection
+    if (-not (Test-GraphConnection)) {
+        Write-Log -Message "Graph connection validation failed. Exiting script." -Level ERROR
+        return
+    }
+    
+    Write-Log -Message "Starting exports to directory: $OutputDirectory" -Level INFO
+    
+    # Define export jobs
+    $exportJobs = @(
+        @{ Name = "Users"; Function = "Export-EntraIDUsers" }
+        @{ Name = "Groups"; Function = "Export-EntraIDGroups" }
+        @{ Name = "EnterpriseApplications"; Function = "Export-EntraIDEnterpriseApplications" }
+        @{ Name = "AppRegistrations"; Function = "Export-EntraIDAppRegistrations" }
+        @{ Name = "ConditionalAccessPolicies"; Function = "Export-EntraIDConditionalAccessPolicies" }
+        @{ Name = "NamedLocations"; Function = "Export-EntraIDNamedLocations" }
+        @{ Name = "TermsOfUse"; Function = "Export-EntraIDTermsOfUse" }
+    )
+    
+    $results = @{}
+    $totalJobs = $exportJobs.Count
+    $currentJob = 0
+    
+    # Variables to store users and groups data for mapping tables
+    $usersData = $null
+    $groupsData = $null
+    
+    foreach ($job in $exportJobs) {
+        $currentJob++
+        $percentComplete = [math]::Round(($currentJob / $totalJobs) * 100)
+        
+        Write-Log -Message "[$currentJob/$totalJobs] Processing $($job.Name)..." -Level INFO
+        Write-Progress -Activity "Entra ID Export" -Status "Exporting $($job.Name)" -PercentComplete $percentComplete -Id 99
+        
+        $outputPath = New-ExportFileName -ObjectType $job.Name -OutputDirectory $OutputDirectory -IncludeTimestamp:$IncludeTimestamp
+        
+        try {
+            $exportResult = & $job.Function -OutputPath $outputPath
+            
+            # Store user and group data for mapping table creation
+            if ($job.Name -eq "Users" -and $exportResult.Success) {
+                $usersData = $exportResult.Data
+            }
+            elseif ($job.Name -eq "Groups" -and $exportResult.Success) {
+                $groupsData = $exportResult.Data
+            }
+            
+            $results[$job.Name] = @{
+                Success = $exportResult.Success
+                OutputPath = $outputPath
+                Timestamp = Get-Date
+            }
+        }
+        catch {
+            Write-Log -Message "Error executing $($job.Name) export: $($_.Exception.Message)" -Level ERROR
+            $results[$job.Name] = @{
+                Success = $false
+                OutputPath = $outputPath
+                Error = $_.Exception.Message
+                Timestamp = Get-Date
+            }
+        }
+    }
+    
+    Write-Progress -Activity "Entra ID Export" -Completed -Id 99
+    
+    # Create and export mapping tables
+    Write-Log -Message "========================================" -Level INFO
+    Write-Log -Message "Creating Mapping Tables" -Level INFO
+    Write-Log -Message "========================================" -Level INFO
+    
+    $userMappingTable = $null
+    $groupMappingTable = $null
+    
+    if ($usersData -and $usersData.Count -gt 0) {
+        $userMappingTable = New-UserMappingTable -Users $usersData
+    }
+    else {
+        Write-Log -Message "No user data available for mapping table creation" -Level WARNING
+    }
+    
+    if ($groupsData -and $groupsData.Count -gt 0) {
+        $groupMappingTable = New-GroupMappingTable -Groups $groupsData
+    }
+    else {
+        Write-Log -Message "No group data available for mapping table creation" -Level WARNING
+    }
+    
+    # Export mapping tables to JSON files
+    if ($userMappingTable -or $groupMappingTable) {
+        $mappingExportResults = Export-MappingTables `
+            -UserMappingTable $userMappingTable `
+            -GroupMappingTable $groupMappingTable `
+            -OutputDirectory $OutputDirectory `
+            -IncludeTimestamp:$IncludeTimestamp
+        
+        $results['UserMappingTable'] = @{
+            Success = $mappingExportResults.UserMapping
+            Timestamp = Get-Date
+        }
+        
+        $results['GroupMappingTable'] = @{
+            Success = $mappingExportResults.GroupMapping
+            Timestamp = Get-Date
+        }
+    }
+    
+    # Summary
+    $endTime = Get-Date
+    $duration = $endTime - $startTime
+    
+    Write-Log -Message "========================================" -Level INFO
+    Write-Log -Message "Export Summary" -Level INFO
+    Write-Log -Message "========================================" -Level INFO
+    Write-Log -Message "Total Duration: $($duration.ToString('hh\:mm\:ss'))" -Level INFO
+    Write-Log -Message "Output Directory: $OutputDirectory" -Level INFO
+    Write-Log -Message "" -Level INFO
+    
+    foreach ($result in $results.GetEnumerator() | Sort-Object Name) {
+        $status = if ($result.Value.Success) { "SUCCESS" } else { "FAILED" }
+        $statusLevel = if ($result.Value.Success) { "SUCCESS" } else { "ERROR" }
+        
+        Write-Log -Message "$($result.Key): $status" -Level $statusLevel
+        
+        if ($result.Value.OutputPath) {
+            Write-Log -Message "  Path: $($result.Value.OutputPath)" -Level INFO
+        }
+        
+        if ($result.Value.Error) {
+            Write-Log -Message "  Error: $($result.Value.Error)" -Level ERROR
+        }
+    }
+    
+    Write-Log -Message "" -Level INFO
+    Write-Log -Message "========================================" -Level INFO
+    Write-Log -Message "Entra ID Export Completed" -Level INFO
+    Write-Log -Message "========================================" -Level INFO
+    
+    # Disconnect from Microsoft Graph
+    try {
+        Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null
+        Write-Log -Message "Disconnected from Microsoft Graph" -Level INFO
+    }
+    catch {
+        Write-Log -Message "Error disconnecting from Microsoft Graph: $($_.Exception.Message)" -Level WARNING
+    }
+    
+    return $results
+}
+
+# ============================================================================
+# SCRIPT EXECUTION
+# ============================================================================
+
+# Execute main function
+Start-EntraIDExport
