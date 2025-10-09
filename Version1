@@ -344,10 +344,14 @@ function Invoke-GraphAPIWithRetry {
             return & $ScriptBlock
         }
         catch {
-            $statusCode = $_.Exception.Response.StatusCode.value__
+            # Safely extract status code with null checking
+            $statusCode = $null
+            if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+                $statusCode = $_.Exception.Response.StatusCode.value__
+            }
             
             # Check if error is retryable (429 = throttling, 5xx = server errors)
-            if ($statusCode -eq 429 -or ($statusCode -ge 500 -and $statusCode -lt 600)) {
+            if ($statusCode -and ($statusCode -eq 429 -or ($statusCode -ge 500 -and $statusCode -lt 600))) {
                 if ($attempt -lt $MaxAttempts) {
                     $retryAfter = $RetryDelay
                     
@@ -366,7 +370,7 @@ function Invoke-GraphAPIWithRetry {
                 }
             }
             else {
-                # Non-retryable error
+                # Non-retryable error or no status code available
                 throw
             }
         }
@@ -773,9 +777,9 @@ function Export-EntraIDUsers {
         
         Write-ProgressLog -Activity "Exporting Users" -Status "Retrieving users from Entra ID..." -PercentComplete 0
         
-        # Use Invoke-GraphAPIWithRetry for the initial request
+        # Use Invoke-GraphAPIWithRetry for the initial request with configured batch size
         $result = Invoke-GraphAPIWithRetry -ScriptBlock {
-            Get-MgUser -All -Property * -ErrorAction Stop
+            Get-MgUser -All -Property * -PageSize $script:Config.BatchSize -ErrorAction Stop
         }
         
         $users = @($result)
@@ -832,7 +836,7 @@ function Export-EntraIDGroups {
         Write-ProgressLog -Activity "Exporting Groups" -Status "Retrieving groups from Entra ID..." -PercentComplete 0
         
         $result = Invoke-GraphAPIWithRetry -ScriptBlock {
-            Get-MgGroup -All -Property * -ErrorAction Stop
+            Get-MgGroup -All -Property * -PageSize $script:Config.BatchSize -ErrorAction Stop
         }
         
         $groups = @($result)
@@ -889,7 +893,7 @@ function Export-EntraIDEnterpriseApplications {
         Write-ProgressLog -Activity "Exporting Enterprise Applications" -Status "Retrieving service principals from Entra ID..." -PercentComplete 0
         
         $result = Invoke-GraphAPIWithRetry -ScriptBlock {
-            Get-MgServicePrincipal -All -Property * -ErrorAction Stop
+            Get-MgServicePrincipal -All -Property * -PageSize $script:Config.BatchSize -ErrorAction Stop
         }
         
         $servicePrincipals = @($result)
@@ -898,7 +902,10 @@ function Export-EntraIDEnterpriseApplications {
         
         if ($servicePrincipals.Count -eq 0) {
             Write-Log -Message "No enterprise applications found in tenant" -Level WARNING
-            return $false
+            return @{
+                Success = $false
+                Data = @()
+            }
         }
         
         # Export to JSON
@@ -908,13 +915,19 @@ function Export-EntraIDEnterpriseApplications {
         Start-Sleep -Milliseconds 500
         Write-Progress -Activity "Exporting Enterprise Applications" -Completed
         
-        return $success
+        return @{
+            Success = $success
+            Data = $servicePrincipals
+        }
     }
     catch {
         Write-Log -Message "Failed to export enterprise applications: $($_.Exception.Message)" -Level ERROR
         Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
         Write-Progress -Activity "Exporting Enterprise Applications" -Completed
-        return $false
+        return @{
+            Success = $false
+            Data = @()
+        }
     }
 }
 
@@ -937,7 +950,7 @@ function Export-EntraIDAppRegistrations {
         Write-ProgressLog -Activity "Exporting App Registrations" -Status "Retrieving applications from Entra ID..." -PercentComplete 0
         
         $result = Invoke-GraphAPIWithRetry -ScriptBlock {
-            Get-MgApplication -All -Property * -ErrorAction Stop
+            Get-MgApplication -All -Property * -PageSize $script:Config.BatchSize -ErrorAction Stop
         }
         
         $applications = @($result)
@@ -946,7 +959,10 @@ function Export-EntraIDAppRegistrations {
         
         if ($applications.Count -eq 0) {
             Write-Log -Message "No app registrations found in tenant" -Level WARNING
-            return $false
+            return @{
+                Success = $false
+                Data = @()
+            }
         }
         
         # Export to JSON
@@ -956,13 +972,19 @@ function Export-EntraIDAppRegistrations {
         Start-Sleep -Milliseconds 500
         Write-Progress -Activity "Exporting App Registrations" -Completed
         
-        return $success
+        return @{
+            Success = $success
+            Data = $applications
+        }
     }
     catch {
         Write-Log -Message "Failed to export app registrations: $($_.Exception.Message)" -Level ERROR
         Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
         Write-Progress -Activity "Exporting App Registrations" -Completed
-        return $false
+        return @{
+            Success = $false
+            Data = @()
+        }
     }
 }
 
@@ -985,7 +1007,7 @@ function Export-EntraIDConditionalAccessPolicies {
         Write-ProgressLog -Activity "Exporting Conditional Access Policies" -Status "Retrieving policies from Entra ID..." -PercentComplete 0
         
         $result = Invoke-GraphAPIWithRetry -ScriptBlock {
-            Get-MgIdentityConditionalAccessPolicy -All -ErrorAction Stop
+            Get-MgIdentityConditionalAccessPolicy -All -PageSize $script:Config.BatchSize -ErrorAction Stop
         }
         
         $policies = @($result)
@@ -994,7 +1016,10 @@ function Export-EntraIDConditionalAccessPolicies {
         
         if ($policies.Count -eq 0) {
             Write-Log -Message "No conditional access policies found in tenant" -Level WARNING
-            return $false
+            return @{
+                Success = $false
+                Data = @()
+            }
         }
         
         # Export to JSON
@@ -1004,13 +1029,19 @@ function Export-EntraIDConditionalAccessPolicies {
         Start-Sleep -Milliseconds 500
         Write-Progress -Activity "Exporting Conditional Access Policies" -Completed
         
-        return $success
+        return @{
+            Success = $success
+            Data = $policies
+        }
     }
     catch {
         Write-Log -Message "Failed to export conditional access policies: $($_.Exception.Message)" -Level ERROR
         Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
         Write-Progress -Activity "Exporting Conditional Access Policies" -Completed
-        return $false
+        return @{
+            Success = $false
+            Data = @()
+        }
     }
 }
 
@@ -1033,7 +1064,7 @@ function Export-EntraIDNamedLocations {
         Write-ProgressLog -Activity "Exporting Named Locations" -Status "Retrieving named locations from Entra ID..." -PercentComplete 0
         
         $result = Invoke-GraphAPIWithRetry -ScriptBlock {
-            Get-MgIdentityConditionalAccessNamedLocation -All -ErrorAction Stop
+            Get-MgIdentityConditionalAccessNamedLocation -All -PageSize $script:Config.BatchSize -ErrorAction Stop
         }
         
         $namedLocations = @($result)
@@ -1042,7 +1073,10 @@ function Export-EntraIDNamedLocations {
         
         if ($namedLocations.Count -eq 0) {
             Write-Log -Message "No named locations found in tenant" -Level WARNING
-            return $false
+            return @{
+                Success = $false
+                Data = @()
+            }
         }
         
         # Export to JSON
@@ -1052,13 +1086,19 @@ function Export-EntraIDNamedLocations {
         Start-Sleep -Milliseconds 500
         Write-Progress -Activity "Exporting Named Locations" -Completed
         
-        return $success
+        return @{
+            Success = $success
+            Data = $namedLocations
+        }
     }
     catch {
         Write-Log -Message "Failed to export named locations: $($_.Exception.Message)" -Level ERROR
         Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
         Write-Progress -Activity "Exporting Named Locations" -Completed
-        return $false
+        return @{
+            Success = $false
+            Data = @()
+        }
     }
 }
 
@@ -1081,7 +1121,7 @@ function Export-EntraIDTermsOfUse {
         Write-ProgressLog -Activity "Exporting Terms of Use" -Status "Retrieving agreements from Entra ID..." -PercentComplete 0
         
         $result = Invoke-GraphAPIWithRetry -ScriptBlock {
-            Get-MgAgreement -All -ErrorAction Stop
+            Get-MgAgreement -All -PageSize $script:Config.BatchSize -ErrorAction Stop
         }
         
         $termsOfUse = @($result)
@@ -1090,7 +1130,10 @@ function Export-EntraIDTermsOfUse {
         
         if ($termsOfUse.Count -eq 0) {
             Write-Log -Message "No terms of use agreements found in tenant" -Level WARNING
-            return $false
+            return @{
+                Success = $false
+                Data = @()
+            }
         }
         
         # Export to JSON
@@ -1100,13 +1143,19 @@ function Export-EntraIDTermsOfUse {
         Start-Sleep -Milliseconds 500
         Write-Progress -Activity "Exporting Terms of Use" -Completed
         
-        return $success
+        return @{
+            Success = $success
+            Data = $termsOfUse
+        }
     }
     catch {
         Write-Log -Message "Failed to export terms of use: $($_.Exception.Message)" -Level ERROR
         Write-Log -Message "Stack Trace: $($_.ScriptStackTrace)" -Level DEBUG
         Write-Progress -Activity "Exporting Terms of Use" -Completed
-        return $false
+        return @{
+            Success = $false
+            Data = @()
+        }
     }
 }
 
